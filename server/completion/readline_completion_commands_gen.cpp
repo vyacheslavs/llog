@@ -12,6 +12,7 @@ namespace {
         "severity",
         "dedup",
         "filterout",
+        "grep",
         "quit",
         "exit",
         nullptr

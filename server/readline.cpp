@@ -1,6 +1,8 @@
 #include "readline.hpp"
 
 #include <cstdlib>
+#include <optional>
+#include <regex>
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <unistd.h>
@@ -13,6 +15,7 @@
 #include "parser/cmd_parser_severity.hpp"
 #include "parser/cmd_parser_dedup.hpp"
 #include "parser/cmd_parser_filterout.hpp"
+#include "parser/cmd_parser_grep.hpp"
 
 namespace {
 
@@ -70,13 +73,19 @@ bool llog::Readline::handle(MessagePtr msg) {
             if (!m_severity_settings[static_cast<int>(msg_cast->sev())])
                 return false;
 
+            const auto& line = msg_cast->msg();
+
             // check filtering
             for (const auto& filter_out : m_filter_outs) {
-                if (msg_cast->msg().find(filter_out) != std::string::npos)
+                if (line.find(filter_out) != std::string::npos)
                     return false;
             }
 
-            const auto& line = msg_cast->msg();
+            if (m_grep.has_value()) {
+                if (!std::regex_search(line, m_grep.value()))
+                    return false;
+            }
+
             bool same_line = last_line == line;
             last_line = line;
 
@@ -163,6 +172,28 @@ bool llog::Readline::handle(MessagePtr msg) {
             }
         }
     }
+
+    if (msg->type() == MessageType::LOG_MSG_TYPE_SERVER_GREP_CHANGE) {
+        auto msg_cast = std::dynamic_pointer_cast<CmdParserGrep>(msg);
+        if (msg_cast) {
+            if (!msg_cast->grep_text().empty()) {
+                try {
+                    m_grep = std::regex(msg_cast->grep_text());
+                    auto _msg =GenericMessage::create(severity::INFO, "system", "GREP: " + msg_cast->grep_text());
+                    process_chain(handler_root, _msg);
+                } catch (std::exception &e) {
+                    auto _msg =GenericMessage::create(severity::INFO, "system", "GREP: failed to set grep: " + msg_cast->grep_text() + ": "+ e.what());
+                    process_chain(handler_root, _msg);
+                    m_grep = std::nullopt;
+                }
+            } else {
+                auto _msg =GenericMessage::create(severity::INFO, "system", "GREP: cleanup");
+                process_chain(handler_root, _msg);
+                m_grep = std::nullopt;
+            }
+        }
+    }
+
     return false;
 }
 

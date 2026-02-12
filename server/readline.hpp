@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+#include <regex>
+
 #include "handler_chain.hpp"
 #include "descriptor.hpp"
 #include "parser/cmd_parser_dedup.hpp"
@@ -20,5 +23,6 @@ namespace llog {
             std::vector<bool> m_severity_settings;
             DedupOnOff::DedupType m_dedup {DedupOnOff::DedupType::ON};
             std::list<std::string> m_filter_outs;
+            std::optional<std::regex> m_grep;
     };
 }

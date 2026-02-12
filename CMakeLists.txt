@@ -41,7 +41,7 @@ add_executable(llog
         server/parser/cmd_parser_dedup.hpp
         server/parser/cmd_parser_dedup.cpp
         server/parser/cmd_parser_filterout.cpp
-
+        server/parser/cmd_parser_grep.cpp
         client/log.cpp
         client/log.h
 )
