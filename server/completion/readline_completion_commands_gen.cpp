@@ -1,6 +1,8 @@
 #include "readline_completion_commands_gen.hpp"
 #include "readline_severity_completion.hpp"
 #include "readline_dedup_completion.hpp"
+#include "readline_filterout_completion.hpp"
+#include "readline_session_completion.hpp"
 
 #include <memory>
 #include <vector>
@@ -13,6 +15,7 @@ namespace {
         "dedup",
         "filterout",
         "grep",
+        "session",
         "quit",
         "exit",
         nullptr
@@ -41,7 +44,9 @@ char ** llog::rl_completion(const char *text, int start, int end) {
 
     static std::unique_ptr<llog::completion_handler> handlers[] = {
         std::make_unique<severity_completion>(),
-        std::make_unique<dedup_completion>()
+        std::make_unique<dedup_completion>(),
+        std::make_unique<filterout_completion>(),
+        std::make_unique<session_completion>()
     };
 
     if (start == 0)

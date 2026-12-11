@@ -7,12 +7,21 @@ namespace llog {
     using CmdParserFilterOutPtr = std::shared_ptr<class CmdParserFilterOut>;
     class CmdParserFilterOut : public Message {
         public:
-            static CmdParserFilterOutPtr create(const std::string& filter_text);
+            enum class Action {
+                ADD,
+                REMOVE,
+                LIST,
+                CLEAR,
+            };
+
+            static CmdParserFilterOutPtr create(Action action, const std::string& filter_text = {});
             [[nodiscard]] MessageType type() const override;
+            [[nodiscard]] Action action() const;
             [[nodiscard]] const std::string& filter_text() const;
 
         private:
             CmdParserFilterOut() = default;
+            Action m_action {Action::LIST};
             std::string m_filter_text;
     };
 

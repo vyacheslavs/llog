@@ -2,6 +2,8 @@
 
 #include <sstream>
 
+#include "utils.h"
+
 llog::CmdParserGrepPtr llog::CmdParserGrep::create(const std::string &filter_text) {
     llog::CmdParserGrepPtr r(new CmdParserGrep);
     r->m_grep_text = filter_text;
@@ -24,7 +26,8 @@ llog::MessagePtr llog::CmdParserGrepParser::parse(const std::vector<std::string>
                 ss << " ";
             ss << msg[idx + 1];
         }
-        return CmdParserGrep::create(ss.str());
+        // trimmed; whitespace-only becomes empty, which clears grep like bare "grep"
+        return CmdParserGrep::create(llog::utils::trim(ss.str()));
     }
     if (msg.size() == 1 && msg[0] == "grep")
         return CmdParserGrep::create(std::string());

@@ -1,8 +1,14 @@
 #include "readline.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
-#include <optional>
-#include <regex>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <unistd.h>
@@ -11,16 +17,23 @@
 #include "log.hpp"
 #include "msglog.hpp"
 #include "completion/readline_completion_commands_gen.hpp"
+#include "completion/readline_session_completion.hpp"
 #include "parser/cmd_parser.hpp"
 #include "parser/cmd_parser_severity.hpp"
 #include "parser/cmd_parser_dedup.hpp"
 #include "parser/cmd_parser_filterout.hpp"
 #include "parser/cmd_parser_grep.hpp"
+#include "parser/cmd_parser_session.hpp"
+#include "utils.h"
 
 namespace {
 
-    constexpr auto PROMPT = "llog> ";
+    constexpr auto MAIN_SESSION_NAME = "main";
+    constexpr size_t MIN_BUFFER_BYTES = 1024;
+    constexpr size_t MAX_BUFFER_BYTES = 512 * 1024 * 1024;
+    std::string g_prompt = "llog> ";
     llog::HandlerChainLinkPtr handler_root;
+    llog::Readline* g_readline = nullptr;
 
     void line_handler(char *line) {
         llog::MessagePtr cmd;
@@ -39,162 +52,489 @@ namespace {
             free(line); // Free the memory allocated by readline
         }
         // Re-install handler for next line
-        rl_callback_handler_install(PROMPT, line_handler);
+        rl_callback_handler_install(g_prompt.c_str(), line_handler);
 
         if (cmd)
             llog::process_chain(handler_root, cmd);
 
     }
 
+    // Temporarily hides the prompt and the line being typed, runs `print`,
+    // then redraws the prompt (picking up any prompt change) and the typed line.
+    template <typename F>
+    void print_above_prompt(F &&print) {
+        char *saved_line = rl_copy_text(0, rl_end);
+        int saved_point = rl_point;
+
+        rl_save_prompt();
+        rl_replace_line("", 0);
+        rl_redisplay();
+
+        print();
+        fflush(stdout);
+
+        rl_restore_prompt();
+        rl_set_prompt(g_prompt.c_str());
+        rl_replace_line(saved_line, 0);
+        rl_point = saved_point;
+        rl_redisplay();
+        free(saved_line);
+    }
+
+    template <int N>
+    int switch_session_key(int, int) {
+        if (g_readline)
+            g_readline->switch_session(N);
+        return 0;
+    }
+
+    // Ctrl+0..9 are only distinguishable from plain digits on terminals that
+    // report modified keys (kitty / CSI-u, or xterm modifyOtherKeys); Alt+0..9
+    // works everywhere and is bound as a fallback.
+    void bind_session_keys() {
+        static rl_command_func_t *funcs[] = {
+            switch_session_key<0>, switch_session_key<1>, switch_session_key<2>, switch_session_key<3>,
+            switch_session_key<4>, switch_session_key<5>, switch_session_key<6>, switch_session_key<7>,
+            switch_session_key<8>, switch_session_key<9>,
+        };
+
+        for (int digit = 0; digit <= 9; digit++) {
+            const int code = '0' + digit;
+            const std::string seqs[] = {
+                "\\e[" + std::to_string(code) + ";5u",          // CSI-u: Ctrl+digit
+                "\\e[27;5;" + std::to_string(code) + "~",       // xterm modifyOtherKeys: Ctrl+digit
+                "\\e" + std::to_string(digit),                  // Alt+digit
+            };
+            for (const auto &seq : seqs)
+                rl_bind_keyseq(seq.c_str(), funcs[digit]);
+        }
+    }
+
+    std::string format_kb(size_t bytes) {
+        if (bytes < 1024)
+            return std::to_string(bytes) + " B";
+        char buf[32];
+        if (bytes < 1024 * 1024)
+            snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / 1024.0);
+        else
+            snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+        return buf;
+    }
+
+    bool is_number(const std::string &s) {
+        return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
+    }
+
 }
 
 llog::ReadlinePtr llog::Readline::create(HandlerChainLinkPtr _handler_root) {
 
-    rl_callback_handler_install(PROMPT, line_handler);
+    rl_callback_handler_install(g_prompt.c_str(), line_handler);
     rl_attempted_completion_function = llog::rl_completion;
+    bind_session_keys();
 
     handler_root = std::move(_handler_root);
     ReadlinePtr rl(new Readline);
 
     rl->m_severity_settings = std::vector<bool>(static_cast<int>(severity::SEVERITY_MAX), true);
-    return std::move(rl);
+    rl->m_sessions.push_back(std::make_unique<Session>(MAIN_SESSION_NAME));
+    g_readline = rl.get();
+    set_session_names_provider([] {
+        return g_readline ? g_readline->session_names() : std::vector<std::string>{};
+    });
+    return rl;
 }
 
 bool llog::Readline::handle(MessagePtr msg) {
 
-    static int last_line_repeated = 0;
-    static std::string last_line;
-    static bool prev_same_line = false;
+    switch (msg->type()) {
+        case MessageType::LOG_MSG_GENERIC:
+            if (auto msg_cast = std::dynamic_pointer_cast<GenericMessage>(msg)) {
+                // every session buffers what passes its own filters, active or not
+                for (auto &session : m_sessions)
+                    session->store(msg_cast);
 
-    if (msg->type() == MessageType::LOG_MSG_GENERIC) {
-        auto msg_cast = std::dynamic_pointer_cast<GenericMessage>(msg);
-        if (msg_cast) {
-
-            if (!m_severity_settings[static_cast<int>(msg_cast->sev())])
-                return false;
-
-            const auto& line = msg_cast->msg();
-
-            // check filtering
-            for (const auto& filter_out : m_filter_outs) {
-                if (line.find(filter_out) != std::string::npos)
-                    return false;
+                if (m_severity_settings[static_cast<int>(msg_cast->sev())] && active().accepts(msg_cast->msg()))
+                    display(msg_cast);
             }
+            break;
 
-            if (m_grep.has_value()) {
-                if (!std::regex_search(line, m_grep.value()))
-                    return false;
+        case MessageType::LOG_MSG_TYPE_SERVER_SEVERITY_CHANGE:
+            if (auto msg_cast = std::dynamic_pointer_cast<SeverityOnOff>(msg)) {
+                auto [sev, onoff] = msg_cast->sev_change();
+                m_severity_settings[static_cast<int>(sev)] = onoff;
             }
+            break;
 
-            bool same_line = last_line == line;
-            last_line = line;
+        case MessageType::LOG_MSG_TYPE_SERVER_DEDUP_CHANGE:
+            if (auto msg_cast = std::dynamic_pointer_cast<DedupOnOff>(msg))
+                m_dedup = msg_cast->onoff();
+            break;
 
-            if (same_line)
-                last_line_repeated++;
+        case MessageType::LOG_MSG_TYPE_SERVER_FILTEROUT_CHANGE:
+            handle_filterout(msg);
+            break;
 
-            if (same_line && m_dedup == DedupOnOff::DedupType::ON)
-                return false;
+        case MessageType::LOG_MSG_TYPE_SERVER_GREP_CHANGE:
+            handle_grep(msg);
+            break;
 
-            if (same_line && m_dedup == DedupOnOff::DedupType::INFO && last_line_repeated > 4)
-                return false;
+        case MessageType::LOG_MSG_TYPE_SERVER_SESSION_CHANGE:
+            handle_session(msg);
+            break;
 
-            char *saved_line = rl_copy_text(0, rl_end);
-            int saved_point = rl_point;
-
-            rl_save_prompt();
-            rl_replace_line("", 0);
-            rl_redisplay();
-
-            if (m_dedup == DedupOnOff::DedupType::OFF) {
-                // Print your message
-                printf("%s\n", msg_cast->formatted().c_str());
-                fflush(stdout);
-            } else {
-                if (same_line) {
-                    // line repeated
-                    if (m_dedup == DedupOnOff::DedupType::INFO) {
-                        // print how much it has been repeated
-                        if (last_line_repeated == 1)
-                            printf("\n");
-
-                        if (last_line_repeated <= 3)
-                            printf(last_line_repeated == 1 ? "\033[A (repeated %d more time)\n" : "\033[A (repeated %d times)      \n", last_line_repeated);
-                        else
-                            printf("\033[A (repeating ...)              \n");
-                        fflush(stdout);
-                    }
-                } else {
-                    if (prev_same_line != same_line) {
-                        printf(last_line_repeated == 1 ? "\033[A (repeated %d more time)\n" : "\033[A (repeated %d times)      \n", last_line_repeated);
-                    }
-                    last_line_repeated = 0;
-                    printf("%s\n", msg_cast->formatted().c_str());
-                    fflush(stdout);
-                }
-                prev_same_line = same_line;
-            }
-
-            // Restore input line and prompt
-            rl_restore_prompt();
-            rl_replace_line(saved_line, 0);
-            rl_point = saved_point;
-            rl_redisplay();
-            free(saved_line);
-        }
-    }
-
-    if (msg->type() == MessageType::LOG_MSG_TYPE_SERVER_SEVERITY_CHANGE) {
-        auto msg_cast = std::dynamic_pointer_cast<SeverityOnOff>(msg);
-        if (msg_cast) {
-            auto [sev, onoff] = msg_cast->sev_change();
-            m_severity_settings[static_cast<int>(sev)] = onoff;
-        }
-    }
-
-    if (msg->type() == MessageType::LOG_MSG_TYPE_SERVER_DEDUP_CHANGE) {
-        auto msg_cast = std::dynamic_pointer_cast<DedupOnOff>(msg);
-        if (msg_cast) {
-            m_dedup = msg_cast->onoff();
-        }
-    }
-
-    if (msg->type() == MessageType::LOG_MSG_TYPE_SERVER_FILTEROUT_CHANGE) {
-        auto msg_cast = std::dynamic_pointer_cast<CmdParserFilterOut>(msg);
-        if (msg_cast) {
-            if (!msg_cast->filter_text().empty()) {
-                auto _msg =GenericMessage::create(severity::INFO, "system", "now filtering out: " + msg_cast->filter_text());
-                process_chain(handler_root, _msg);
-                m_filter_outs.push_back(msg_cast->filter_text());
-            } else {
-                auto _msg =GenericMessage::create(severity::INFO, "system", "filters are cleared");
-                process_chain(handler_root, _msg);
-                m_filter_outs.clear();
-            }
-        }
-    }
-
-    if (msg->type() == MessageType::LOG_MSG_TYPE_SERVER_GREP_CHANGE) {
-        auto msg_cast = std::dynamic_pointer_cast<CmdParserGrep>(msg);
-        if (msg_cast) {
-            if (!msg_cast->grep_text().empty()) {
-                try {
-                    m_grep = std::regex(msg_cast->grep_text());
-                    auto _msg =GenericMessage::create(severity::INFO, "system", "GREP: " + msg_cast->grep_text());
-                    process_chain(handler_root, _msg);
-                } catch (std::exception &e) {
-                    auto _msg =GenericMessage::create(severity::INFO, "system", "GREP: failed to set grep: " + msg_cast->grep_text() + ": "+ e.what());
-                    process_chain(handler_root, _msg);
-                    m_grep = std::nullopt;
-                }
-            } else {
-                auto _msg =GenericMessage::create(severity::INFO, "system", "GREP: cleanup");
-                process_chain(handler_root, _msg);
-                m_grep = std::nullopt;
-            }
-        }
+        default:
+            break;
     }
 
     return false;
+}
+
+void llog::Readline::display(const GenericMessagePtr &msg) {
+    const auto &line = msg->msg();
+
+    bool same_line = m_last_line == line;
+    m_last_line = line;
+
+    if (same_line)
+        m_last_line_repeated++;
+
+    if (same_line && m_dedup == DedupOnOff::DedupType::ON)
+        return;
+
+    if (same_line && m_dedup == DedupOnOff::DedupType::INFO && m_last_line_repeated > 4)
+        return;
+
+    print_above_prompt([&] {
+        if (m_dedup == DedupOnOff::DedupType::OFF) {
+            printf("%s\n", msg->formatted().c_str());
+        } else {
+            if (same_line) {
+                // line repeated
+                if (m_dedup == DedupOnOff::DedupType::INFO) {
+                    // print how much it has been repeated
+                    if (m_last_line_repeated == 1)
+                        printf("\n");
+
+                    if (m_last_line_repeated <= 3)
+                        printf(m_last_line_repeated == 1 ? "\033[A (repeated %d more time)\n" : "\033[A (repeated %d times)      \n", m_last_line_repeated);
+                    else
+                        printf("\033[A (repeating ...)              \n");
+                }
+            } else {
+                if (m_prev_same_line != same_line) {
+                    printf(m_last_line_repeated == 1 ? "\033[A (repeated %d more time)\n" : "\033[A (repeated %d times)      \n", m_last_line_repeated);
+                }
+                m_last_line_repeated = 0;
+                printf("%s\n", msg->formatted().c_str());
+            }
+            m_prev_same_line = same_line;
+        }
+    });
+}
+
+void llog::Readline::report(const std::string &text) const {
+    // printed directly so the active session's filters can't hide command feedback
+    auto formatted = GenericMessage::create(severity::INFO, "system", text)->formatted();
+    print_above_prompt([&] {
+        printf("%s\n", formatted.c_str());
+    });
+}
+
+void llog::Readline::reset_dedup() {
+    m_last_line_repeated = 0;
+    m_last_line.clear();
+    m_prev_same_line = false;
+}
+
+void llog::Readline::update_prompt() const {
+    const auto &name = m_sessions[m_active]->name();
+    g_prompt = m_active == 0 ? "llog> " : "llog:" + name + "> ";
+}
+
+std::vector<std::string> llog::Readline::session_names() const {
+    std::vector<std::string> names;
+    names.reserve(m_sessions.size());
+    for (const auto &session : m_sessions)
+        names.push_back(session->name());
+    return names;
+}
+
+llog::Session & llog::Readline::active() {
+    return *m_sessions[m_active];
+}
+
+std::optional<size_t> llog::Readline::find_session(const std::string &name_or_index) const {
+    for (size_t idx = 0; idx < m_sessions.size(); idx++) {
+        if (m_sessions[idx]->name() == name_or_index)
+            return idx;
+    }
+
+    // names can't be numeric (enforced on create), so a number is always an index
+    if (is_number(name_or_index) && name_or_index.size() < 6) {
+        auto idx = std::stoul(name_or_index);
+        if (idx < m_sessions.size())
+            return idx;
+    }
+
+    return std::nullopt;
+}
+
+void llog::Readline::switch_session(size_t index) {
+    if (index >= m_sessions.size()) {
+        report("session: no session " + std::to_string(index));
+        return;
+    }
+
+    m_active = index;
+    reset_dedup();
+    update_prompt();
+    replay_active();
+}
+
+void llog::Readline::replay_active() {
+    const auto &session = active();
+
+    print_above_prompt([&] {
+        // clear the visible screen (scrollback is kept) and redraw from the session's buffer
+        printf("\033[H\033[2J");
+        printf("%s\n", GenericMessage::create(severity::INFO, "system",
+            "session " + std::to_string(m_active) + ": " + session.name() +
+            " (" + format_kb(session.buffer_bytes()) + " buffered)")->formatted().c_str());
+
+        const std::string *prev = nullptr;
+        int repeated = 0;
+        auto flush_repeated = [&] {
+            if (repeated > 0 && m_dedup == DedupOnOff::DedupType::INFO)
+                printf(repeated == 1 ? " (repeated %d more time)\n" : " (repeated %d times)\n", repeated);
+            repeated = 0;
+        };
+
+        for (const auto &msg : session.buffer()) {
+            // filters may have changed since the line was buffered
+            if (!m_severity_settings[static_cast<int>(msg->sev())] || !session.accepts(msg->msg()))
+                continue;
+
+            if (m_dedup != DedupOnOff::DedupType::OFF && prev && *prev == msg->msg()) {
+                repeated++;
+                continue;
+            }
+
+            flush_repeated();
+            printf("%s\n", msg->formatted().c_str());
+            prev = &msg->msg();
+        }
+        flush_repeated();
+    });
+}
+
+void llog::Readline::save_active(const std::string &path_text) {
+    namespace fs = std::filesystem;
+
+    std::string expanded = path_text;
+    if (expanded == "~" || expanded.rfind("~/", 0) == 0) {
+        if (const char *home = getenv("HOME"))
+            expanded = home + expanded.substr(1);
+    }
+
+    std::error_code ec;
+    fs::path path = fs::absolute(expanded, ec);
+    if (ec) {
+        report("session: can't resolve path '" + path_text + "': " + ec.message());
+        return;
+    }
+
+    if (fs::exists(path, ec)) {
+        report("session: file already exists, not overwriting: " + path.string());
+        return;
+    }
+
+    std::ofstream out(path);
+    if (!out) {
+        report("session: can't open '" + path.string() + "': " + strerror(errno));
+        return;
+    }
+
+    // same lines a switch would replay (current filters and severity), without dedup collapsing
+    const auto &session = active();
+    size_t lines = 0;
+    for (const auto &msg : session.buffer()) {
+        if (!m_severity_settings[static_cast<int>(msg->sev())] || !session.accepts(msg->msg()))
+            continue;
+        out << utils::strip_ansi(msg->formatted()) << '\n';
+        lines++;
+    }
+
+    out.close();
+    if (!out) {
+        report("session: failed writing '" + path.string() + "': " + strerror(errno));
+        return;
+    }
+
+    report("session: saved " + std::to_string(lines) + " line(s) of " + session.name() + " to " + path.string());
+}
+
+void llog::Readline::handle_filterout(const MessagePtr &msg) {
+    auto msg_cast = std::dynamic_pointer_cast<CmdParserFilterOut>(msg);
+    if (!msg_cast)
+        return;
+
+    auto &filter_outs = active().filter_outs();
+    const auto &text = msg_cast->filter_text();
+
+    switch (msg_cast->action()) {
+        case CmdParserFilterOut::Action::ADD:
+            if (std::find(filter_outs.begin(), filter_outs.end(), text) != filter_outs.end()) {
+                report("filterout: already present: " + text);
+            } else {
+                filter_outs.push_back(text);
+                report("filterout: added: " + text);
+            }
+            break;
+
+        case CmdParserFilterOut::Action::REMOVE: {
+            // exact text match first, then fall back to 1-based index from "filterout list"
+            auto it = std::find(filter_outs.begin(), filter_outs.end(), text);
+            if (it == filter_outs.end() && is_number(text) && text.size() < 6) {
+                auto idx = std::stoul(text);
+                if (idx >= 1 && idx <= filter_outs.size())
+                    it = std::next(filter_outs.begin(), static_cast<long>(idx - 1));
+            }
+            if (it == filter_outs.end()) {
+                report("filterout: not found: " + text);
+            } else {
+                report("filterout: removed: " + *it);
+                filter_outs.erase(it);
+            }
+            break;
+        }
+
+        case CmdParserFilterOut::Action::LIST:
+            if (filter_outs.empty()) {
+                report("filterout: no active filters in session " + active().name());
+            } else {
+                report("filterout: " + std::to_string(filter_outs.size()) + " active filter(s) in session " + active().name() + ":");
+                int idx = 1;
+                for (const auto &f : filter_outs)
+                    report("  " + std::to_string(idx++) + ": " + f);
+            }
+            break;
+
+        case CmdParserFilterOut::Action::CLEAR:
+            filter_outs.clear();
+            report("filterout: filters are cleared");
+            break;
+    }
+}
+
+void llog::Readline::handle_grep(const MessagePtr &msg) {
+    auto msg_cast = std::dynamic_pointer_cast<CmdParserGrep>(msg);
+    if (!msg_cast)
+        return;
+
+    const auto &pattern = msg_cast->grep_text();
+    if (pattern.empty()) {
+        active().clear_grep();
+        report("GREP: cleanup");
+        return;
+    }
+
+    try {
+        active().set_grep(pattern);
+        report("GREP: " + pattern);
+    } catch (std::exception &e) {
+        report("GREP: failed to set grep: " + pattern + ": " + e.what());
+    }
+}
+
+void llog::Readline::handle_session(const MessagePtr &msg) {
+    auto msg_cast = std::dynamic_pointer_cast<CmdParserSession>(msg);
+    if (!msg_cast)
+        return;
+
+    const auto &target = msg_cast->target();
+
+    switch (msg_cast->action()) {
+        case CmdParserSession::Action::CREATE:
+            if (is_number(target)) {
+                report("session: name can't be a number: " + target);
+            } else if (find_session(target)) {
+                report("session: already exists: " + target);
+            } else {
+                m_sessions.push_back(std::make_unique<Session>(target));
+                auto idx = m_sessions.size() - 1;
+                std::string hint = idx <= 9 ? " (Ctrl+" + std::to_string(idx) + " / Alt+" + std::to_string(idx) + ")" : "";
+                report("session: created " + std::to_string(idx) + ": " + target + hint);
+            }
+            break;
+
+        case CmdParserSession::Action::REMOVE: {
+            auto idx = find_session(target);
+            if (!idx) {
+                report("session: not found: " + target);
+            } else if (*idx == 0) {
+                report("session: the main session can't be removed");
+            } else {
+                auto name = m_sessions[*idx]->name();
+                bool was_active = *idx == m_active;
+                if (*idx < m_active)
+                    m_active--;
+                m_sessions.erase(m_sessions.begin() + static_cast<long>(*idx));
+                if (was_active)
+                    switch_session(0);
+                report("session: removed: " + name);
+            }
+            break;
+        }
+
+        case CmdParserSession::Action::LIST:
+            for (size_t idx = 0; idx < m_sessions.size(); idx++) {
+                const auto &s = *m_sessions[idx];
+                std::string line = (idx == m_active ? "* " : "  ") + std::to_string(idx) + ": " + s.name() +
+                    "  [" + format_kb(s.buffer_bytes()) + " / " + format_kb(s.buffer_limit()) + "]";
+                if (!s.filter_outs().empty())
+                    line += "  filterout: " + std::to_string(s.filter_outs().size());
+                if (!s.grep_text().empty())
+                    line += "  grep: " + s.grep_text();
+                report(line);
+            }
+            break;
+
+        case CmdParserSession::Action::BUFFER: {
+            auto &session = active();
+            if (target.empty()) {
+                report("session: " + session.name() + " buffer: " + format_kb(session.buffer_bytes()) +
+                       " used of " + format_kb(session.buffer_limit()));
+                break;
+            }
+
+            auto size = utils::parse_size(target);
+            if (!size) {
+                report("session: invalid size '" + target + "' (examples: 65536, 100k, 2m)");
+            } else if (*size < MIN_BUFFER_BYTES || *size > MAX_BUFFER_BYTES) {
+                report("session: buffer size must be between " + format_kb(MIN_BUFFER_BYTES) +
+                       " and " + format_kb(MAX_BUFFER_BYTES));
+            } else {
+                session.set_buffer_limit(*size);
+                report("session: " + session.name() + " buffer set to " + format_kb(*size) +
+                       " (" + format_kb(session.buffer_bytes()) + " used)");
+            }
+            break;
+        }
+
+        case CmdParserSession::Action::SAVE:
+            save_active(target);
+            break;
+
+        case CmdParserSession::Action::SWITCH: {
+            auto idx = find_session(target);
+            if (!idx)
+                report("session: not found: " + target);
+            else
+                switch_session(*idx);
+            break;
+        }
+    }
 }
 
 int llog::Readline::fd() const {
@@ -206,6 +546,8 @@ void llog::Readline::read() {
 }
 
 llog::Readline::~Readline() {
+    if (g_readline == this)
+        g_readline = nullptr;
     rl_callback_handler_remove();
 }
 
