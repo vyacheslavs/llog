@@ -20,6 +20,8 @@ add_executable(llog
         server/lambda_handler.hpp
         server/readline.hpp
         server/readline.cpp
+        server/session.hpp
+        server/session.cpp
         server/msglog.cpp
         server/msglog.hpp
         server/dqueue.cpp
@@ -44,6 +46,9 @@ add_executable(llog
         server/completion/readline_filterout_completion.cpp
         server/completion/readline_filterout_completion.hpp
         server/parser/cmd_parser_grep.cpp
+        server/parser/cmd_parser_session.cpp
+        server/completion/readline_session_completion.cpp
+        server/completion/readline_session_completion.hpp
         client/log.cpp
         client/log.h
 )

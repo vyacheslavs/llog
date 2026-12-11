@@ -1,0 +1,56 @@
+#pragma once
+
+#include <cstddef>
+#include <deque>
+#include <list>
+#include <optional>
+#include <regex>
+#include <string>
+
+#include "msglog.hpp"
+
+namespace llog {
+
+    // A named view over the incoming log stream: its own filterout/grep
+    // filters plus a byte-capped memory buffer of the lines that passed them.
+    class Session {
+        public:
+            static constexpr size_t DEFAULT_BUFFER_BYTES = 50 * 1024;
+
+            explicit Session(std::string name, size_t buffer_limit = DEFAULT_BUFFER_BYTES);
+
+            [[nodiscard]] const std::string& name() const;
+
+            // true if the line passes this session's filterout and grep filters
+            [[nodiscard]] bool accepts(const std::string& line) const;
+
+            // buffers the message if it passes the filters; evicts oldest lines past the byte limit
+            void store(const GenericMessagePtr& msg);
+
+            [[nodiscard]] const std::deque<GenericMessagePtr>& buffer() const;
+            [[nodiscard]] size_t buffer_bytes() const;
+            [[nodiscard]] size_t buffer_limit() const;
+            // evicts the oldest lines right away if the buffer is now over the limit
+            void set_buffer_limit(size_t limit);
+
+            std::list<std::string>& filter_outs();
+            [[nodiscard]] const std::list<std::string>& filter_outs() const;
+
+            // throws std::regex_error on an invalid pattern, leaving the old grep in place
+            void set_grep(const std::string& pattern);
+            void clear_grep();
+            [[nodiscard]] const std::string& grep_text() const;
+
+        private:
+            void evict();
+
+            std::string m_name;
+            size_t m_buffer_limit;
+            size_t m_buffer_bytes {0};
+            std::deque<GenericMessagePtr> m_buffer;
+
+            std::list<std::string> m_filter_outs;
+            std::optional<std::regex> m_grep;
+            std::string m_grep_text;
+    };
+}
