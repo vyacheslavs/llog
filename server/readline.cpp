@@ -1,5 +1,6 @@
 #include "readline.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <optional>
 #include <regex>
@@ -161,14 +162,54 @@ bool llog::Readline::handle(MessagePtr msg) {
     if (msg->type() == MessageType::LOG_MSG_TYPE_SERVER_FILTEROUT_CHANGE) {
         auto msg_cast = std::dynamic_pointer_cast<CmdParserFilterOut>(msg);
         if (msg_cast) {
-            if (!msg_cast->filter_text().empty()) {
-                auto _msg =GenericMessage::create(severity::INFO, "system", "now filtering out: " + msg_cast->filter_text());
-                process_chain(handler_root, _msg);
-                m_filter_outs.push_back(msg_cast->filter_text());
-            } else {
-                auto _msg =GenericMessage::create(severity::INFO, "system", "filters are cleared");
-                process_chain(handler_root, _msg);
-                m_filter_outs.clear();
+            auto report = [](const std::string &text) {
+                process_chain(handler_root, GenericMessage::create(severity::INFO, "system", text));
+            };
+            const auto &text = msg_cast->filter_text();
+
+            switch (msg_cast->action()) {
+                case CmdParserFilterOut::Action::ADD:
+                    if (std::find(m_filter_outs.begin(), m_filter_outs.end(), text) != m_filter_outs.end()) {
+                        report("filterout: already present: " + text);
+                    } else {
+                        m_filter_outs.push_back(text);
+                        report("filterout: added: " + text);
+                    }
+                    break;
+
+                case CmdParserFilterOut::Action::REMOVE: {
+                    // exact text match first, then fall back to 1-based index from "filterout list"
+                    auto it = std::find(m_filter_outs.begin(), m_filter_outs.end(), text);
+                    if (it == m_filter_outs.end() && !text.empty() &&
+                        std::all_of(text.begin(), text.end(), ::isdigit)) {
+                        auto idx = std::stoul(text);
+                        if (idx >= 1 && idx <= m_filter_outs.size())
+                            it = std::next(m_filter_outs.begin(), static_cast<long>(idx - 1));
+                    }
+                    if (it == m_filter_outs.end()) {
+                        report("filterout: not found: " + text);
+                    } else {
+                        report("filterout: removed: " + *it);
+                        m_filter_outs.erase(it);
+                    }
+                    break;
+                }
+
+                case CmdParserFilterOut::Action::LIST:
+                    if (m_filter_outs.empty()) {
+                        report("filterout: no active filters");
+                    } else {
+                        report("filterout: " + std::to_string(m_filter_outs.size()) + " active filter(s):");
+                        int idx = 1;
+                        for (const auto &f : m_filter_outs)
+                            report("  " + std::to_string(idx++) + ": " + f);
+                    }
+                    break;
+
+                case CmdParserFilterOut::Action::CLEAR:
+                    m_filter_outs.clear();
+                    report("filterout: filters are cleared");
+                    break;
             }
         }
     }

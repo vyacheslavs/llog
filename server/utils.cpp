@@ -15,6 +15,15 @@ std::vector<std::string> llog::utils::splitString(const std::string &inputString
     return words;
 }
 
+std::string llog::utils::trim(const std::string &s) {
+    const char *ws = " \t\r\n\f\v";
+    auto begin = s.find_first_not_of(ws);
+    if (begin == std::string::npos)
+        return {};
+    auto end = s.find_last_not_of(ws);
+    return s.substr(begin, end - begin + 1);
+}
+
 std::string llog::utils::create_session_path(const std::string &session_hint) {
     auto hint = session_hint;
     if (hint.empty()) {
