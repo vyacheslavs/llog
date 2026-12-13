@@ -15,10 +15,11 @@
 
 // File format: a text file of space-separated records, one per line.
 //
-//   llog-state 1
+//   llog-state 2                    (version 1 files, without capture records, are read too)
 //   dedup on|off|info
 //   severity <name> on|off          (one per severity)
 //   active <index>
+//   capture <keyword> [<value>]     (zero or more, in order; the value is the pinned one, if any)
 //   session <name>                  (starts a session block; the first one is main)
 //   limit <bytes>
 //   filterout <text>                (zero or more, in order)
@@ -32,7 +33,9 @@
 namespace {
 
     constexpr auto MAGIC = "llog-state";
-    constexpr int VERSION = 1;
+    constexpr int VERSION = 2;
+    // oldest version this build can read; version 1 has no capture records
+    constexpr int MIN_VERSION = 1;
 
     const char *severity_names[] = {"error", "warning", "info", "verbose", "debug", "trace"};
     static_assert(std::size(severity_names) == static_cast<size_t>(llog::severity::SEVERITY_MAX));
@@ -104,12 +107,18 @@ namespace {
 }
 
 void llog::write_state(std::ostream &out, DedupOnOff::DedupType dedup, const std::vector<bool> &severity_settings,
-                       size_t active, const std::vector<std::unique_ptr<Session>> &sessions) {
+                       size_t active, const std::vector<std::unique_ptr<Session>> &sessions, const Captures &captures) {
     out << MAGIC << ' ' << VERSION << '\n';
     out << "dedup " << dedup_name(dedup) << '\n';
     for (size_t idx = 0; idx < std::size(severity_names) && idx < severity_settings.size(); idx++)
         out << "severity " << severity_names[idx] << ' ' << (severity_settings[idx] ? "on" : "off") << '\n';
     out << "active " << active << '\n';
+    for (const auto &capture : captures.list()) {
+        out << "capture " << escape(capture.keyword);
+        if (capture.value)
+            out << ' ' << escape(*capture.value);
+        out << '\n';
+    }
 
     for (const auto &session : sessions) {
         out << "session " << escape(session->name()) << '\n';
@@ -154,7 +163,8 @@ std::optional<llog::SavedState> llog::read_state(std::istream &in, std::string &
         if (!header) {
             if (tok.size() != 2 || key != MAGIC)
                 return fail("not an llog state file");
-            if (tok[1] != std::to_string(VERSION))
+            auto version = parse_uint<int>(tok[1], VERSION);
+            if (!version || *version < MIN_VERSION)
                 return fail("unsupported state file version " + tok[1]);
             header = true;
             continue;
@@ -178,6 +188,19 @@ std::optional<llog::SavedState> llog::read_state(std::istream &in, std::string &
             active = parse_uint<size_t>(tok[1], 1u << 20);
             if (!active)
                 return fail("invalid active session: " + tok[1]);
+
+        } else if (key == "capture" && (tok.size() == 2 || tok.size() == 3) && !current) {
+            auto keyword = unescape(tok[1]);
+            if (!keyword || keyword->empty() || keyword->find_first_of(": \t\r\n") != std::string::npos)
+                return fail("invalid capture keyword");
+            std::optional<std::string> value;
+            if (tok.size() == 3) {
+                value = unescape(tok[2]);
+                if (!value)
+                    return fail("invalid capture value");
+            }
+            if (!state.captures.add(*keyword, value))
+                return fail("duplicate capture: " + *keyword);
 
         } else if (key == "session" && tok.size() == 2 && !current) {
             auto name = unescape(tok[1]);

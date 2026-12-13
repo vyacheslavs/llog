@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "captures.hpp"
 #include "handler_chain.hpp"
 #include "descriptor.hpp"
 #include "session.hpp"
@@ -24,6 +25,7 @@ namespace llog {
             // switches to the session at the given index (0 = main) and replays its buffer
             void switch_session(size_t index);
             [[nodiscard]] std::vector<std::string> session_names() const;
+            [[nodiscard]] const Captures& captures() const;
 
         private:
             Readline() = default;
@@ -37,6 +39,7 @@ namespace llog {
             void handle_filterout(const MessagePtr& msg);
             void handle_grep(const MessagePtr& msg);
             void handle_session(const MessagePtr& msg);
+            void handle_capture(const MessagePtr& msg);
             void save_active(const std::string& path);
             // "save"/"restore": all sessions, their filters and buffers, plus dedup and severity settings
             void save_state(const std::string& path);
@@ -48,6 +51,8 @@ namespace llog {
 
             std::vector<bool> m_severity_settings;
             DedupOnOff::DedupType m_dedup {DedupOnOff::DedupType::ON};
+            // global: captured lines are taken out before any session sees them
+            Captures m_captures;
 
             // m_sessions[0] is the main session and is never removed
             std::vector<std::unique_ptr<Session>> m_sessions;

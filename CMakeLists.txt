@@ -22,6 +22,8 @@ add_executable(llog
         server/readline.cpp
         server/session.hpp
         server/session.cpp
+        server/captures.hpp
+        server/captures.cpp
         server/msglog.cpp
         server/msglog.hpp
         server/dqueue.cpp
@@ -49,6 +51,10 @@ add_executable(llog
         server/parser/cmd_parser_session.cpp
         server/parser/cmd_parser_state.hpp
         server/parser/cmd_parser_state.cpp
+        server/parser/cmd_parser_capture.hpp
+        server/parser/cmd_parser_capture.cpp
+        server/completion/readline_capture_completion.hpp
+        server/completion/readline_capture_completion.cpp
         server/state_file.hpp
         server/state_file.cpp
         server/completion/readline_session_completion.cpp

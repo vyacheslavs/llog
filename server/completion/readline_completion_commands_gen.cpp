@@ -3,6 +3,7 @@
 #include "readline_dedup_completion.hpp"
 #include "readline_filterout_completion.hpp"
 #include "readline_session_completion.hpp"
+#include "readline_capture_completion.hpp"
 
 #include <memory>
 #include <vector>
@@ -16,6 +17,7 @@ namespace {
         "filterout",
         "grep",
         "session",
+        "capture",
         "save",
         "restore",
         "quit",
@@ -48,7 +50,8 @@ char ** llog::rl_completion(const char *text, int start, int end) {
         std::make_unique<severity_completion>(),
         std::make_unique<dedup_completion>(),
         std::make_unique<filterout_completion>(),
-        std::make_unique<session_completion>()
+        std::make_unique<session_completion>(),
+        std::make_unique<capture_completion>()
     };
 
     if (start == 0)
