@@ -24,13 +24,15 @@
 #include "parser/cmd_parser_filterout.hpp"
 #include "parser/cmd_parser_grep.hpp"
 #include "parser/cmd_parser_session.hpp"
+#include "parser/cmd_parser_state.hpp"
+#include "state_file.hpp"
 #include "utils.h"
 
 namespace {
 
     constexpr auto MAIN_SESSION_NAME = "main";
-    constexpr size_t MIN_BUFFER_BYTES = 1024;
-    constexpr size_t MAX_BUFFER_BYTES = 512 * 1024 * 1024;
+    constexpr size_t MIN_BUFFER_BYTES = llog::Session::MIN_BUFFER_BYTES;
+    constexpr size_t MAX_BUFFER_BYTES = llog::Session::MAX_BUFFER_BYTES;
     std::string g_prompt = "llog> ";
     llog::HandlerChainLinkPtr handler_root;
     llog::Readline* g_readline = nullptr;
@@ -125,6 +127,20 @@ namespace {
         return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
     }
 
+    // expands a leading ~ and makes the path absolute; on failure returns nullopt and sets ec
+    std::optional<std::filesystem::path> resolve_path(const std::string &path_text, std::error_code &ec) {
+        std::string expanded = path_text;
+        if (expanded == "~" || expanded.rfind("~/", 0) == 0) {
+            if (const char *home = getenv("HOME"))
+                expanded = home + expanded.substr(1);
+        }
+
+        auto path = std::filesystem::absolute(expanded, ec);
+        if (ec)
+            return std::nullopt;
+        return path;
+    }
+
 }
 
 llog::ReadlinePtr llog::Readline::create(HandlerChainLinkPtr _handler_root) {
@@ -182,6 +198,15 @@ bool llog::Readline::handle(MessagePtr msg) {
 
         case MessageType::LOG_MSG_TYPE_SERVER_SESSION_CHANGE:
             handle_session(msg);
+            break;
+
+        case MessageType::LOG_MSG_TYPE_SERVER_STATE_CHANGE:
+            if (auto msg_cast = std::dynamic_pointer_cast<CmdParserState>(msg)) {
+                if (msg_cast->action() == CmdParserState::Action::SAVE)
+                    save_state(msg_cast->path());
+                else
+                    restore_state(msg_cast->path());
+            }
             break;
 
         default:
@@ -340,18 +365,13 @@ void llog::Readline::replay_active() {
 void llog::Readline::save_active(const std::string &path_text) {
     namespace fs = std::filesystem;
 
-    std::string expanded = path_text;
-    if (expanded == "~" || expanded.rfind("~/", 0) == 0) {
-        if (const char *home = getenv("HOME"))
-            expanded = home + expanded.substr(1);
-    }
-
     std::error_code ec;
-    fs::path path = fs::absolute(expanded, ec);
-    if (ec) {
+    auto resolved = resolve_path(path_text, ec);
+    if (!resolved) {
         report("session: can't resolve path '" + path_text + "': " + ec.message());
         return;
     }
+    const auto &path = *resolved;
 
     if (fs::exists(path, ec)) {
         report("session: file already exists, not overwriting: " + path.string());
@@ -385,6 +405,70 @@ void llog::Readline::save_active(const std::string &path_text) {
     }
 
     report("session: saved " + std::to_string(lines) + " line(s) of " + session.name() + " to " + path.string());
+}
+
+void llog::Readline::save_state(const std::string &path_text) {
+    namespace fs = std::filesystem;
+
+    std::error_code ec;
+    auto resolved = resolve_path(path_text, ec);
+    if (!resolved) {
+        report("save: can't resolve path '" + path_text + "': " + ec.message());
+        return;
+    }
+    const auto &path = *resolved;
+
+    if (fs::exists(path, ec)) {
+        report("save: file already exists, not overwriting: " + path.string());
+        return;
+    }
+
+    std::ofstream out(path);
+    if (!out) {
+        report("save: can't open '" + path.string() + "': " + strerror(errno));
+        return;
+    }
+
+    write_state(out, m_dedup, m_severity_settings, m_active, m_sessions);
+
+    out.close();
+    if (!out) {
+        report("save: failed writing '" + path.string() + "': " + strerror(errno));
+        return;
+    }
+
+    report("save: saved " + std::to_string(m_sessions.size()) + " session(s) to " + path.string());
+}
+
+void llog::Readline::restore_state(const std::string &path_text) {
+    std::error_code ec;
+    auto resolved = resolve_path(path_text, ec);
+    if (!resolved) {
+        report("restore: can't resolve path '" + path_text + "': " + ec.message());
+        return;
+    }
+    const auto &path = *resolved;
+
+    std::ifstream in(path);
+    if (!in) {
+        report("restore: can't open '" + path.string() + "': " + strerror(errno));
+        return;
+    }
+
+    // the whole file is parsed and validated before anything is replaced
+    std::string error;
+    auto state = read_state(in, error);
+    if (!state) {
+        report("restore: " + path.string() + ": " + error + "; nothing restored");
+        return;
+    }
+
+    m_sessions = std::move(state->sessions);
+    m_dedup = state->dedup;
+    m_severity_settings = std::move(state->severity_settings);
+    switch_session(state->active);
+
+    report("restore: restored " + std::to_string(m_sessions.size()) + " session(s) from " + path.string());
 }
 
 void llog::Readline::handle_filterout(const MessagePtr &msg) {

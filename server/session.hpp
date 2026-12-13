@@ -17,6 +17,8 @@ namespace llog {
     class Session {
         public:
             static constexpr size_t DEFAULT_BUFFER_BYTES = 50 * 1024;
+            static constexpr size_t MIN_BUFFER_BYTES = 1024;
+            static constexpr size_t MAX_BUFFER_BYTES = 512 * 1024 * 1024;
 
             explicit Session(std::string name, size_t buffer_limit = DEFAULT_BUFFER_BYTES);
 
@@ -36,6 +38,10 @@ namespace llog {
             // a line identical to the last buffered one is dropped in dedup on mode,
             // counted on that entry in dedup info mode, and stored again in dedup off mode
             void store(const GenericMessagePtr& msg, DedupOnOff::DedupType dedup);
+
+            // appends an entry as is, bypassing filters and dedup (used when restoring saved state);
+            // evicts oldest lines past the byte limit
+            void append(const GenericMessagePtr& msg, int repeated);
 
             [[nodiscard]] const std::deque<Entry>& buffer() const;
             [[nodiscard]] size_t buffer_bytes() const;

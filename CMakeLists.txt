@@ -47,6 +47,10 @@ add_executable(llog
         server/completion/readline_filterout_completion.hpp
         server/parser/cmd_parser_grep.cpp
         server/parser/cmd_parser_session.cpp
+        server/parser/cmd_parser_state.hpp
+        server/parser/cmd_parser_state.cpp
+        server/state_file.hpp
+        server/state_file.cpp
         server/completion/readline_session_completion.cpp
         server/completion/readline_session_completion.hpp
         client/log.cpp

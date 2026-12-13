@@ -9,6 +9,7 @@
 #include "cmd_parser_filterout.hpp"
 #include "cmd_parser_grep.hpp"
 #include "cmd_parser_session.hpp"
+#include "cmd_parser_state.hpp"
 
 llog::MessagePtr llog::parse_cmd(const std::string &cmd) {
 
@@ -18,6 +19,7 @@ llog::MessagePtr llog::parse_cmd(const std::string &cmd) {
         std::make_unique<CmdParserFilterOutParser>(),
         std::make_unique<CmdParserGrepParser>(),
         std::make_unique<CmdParserSessionParser>(),
+        std::make_unique<CmdParserStateParser>(),
     };
 
     if (cmd == "q" || cmd == "exit" || cmd == "quit")
