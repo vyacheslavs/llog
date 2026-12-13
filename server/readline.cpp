@@ -25,6 +25,7 @@
 #include "parser/cmd_parser_grep.hpp"
 #include "parser/cmd_parser_session.hpp"
 #include "parser/cmd_parser_state.hpp"
+#include "parser/cmd_parser_capture.hpp"
 #include "state_file.hpp"
 #include "utils.h"
 
@@ -36,6 +37,61 @@ namespace {
     std::string g_prompt = "llog> ";
     llog::HandlerChainLinkPtr handler_root;
     llog::Readline* g_readline = nullptr;
+
+    // rows of pinned capture values currently drawn right above the prompt
+    int g_pinned_rows = 0;
+
+    // "keyword:value" on one terminal row: control characters become spaces and the line is cut
+    // to the terminal width, so each pin takes exactly one row and the area can be erased reliably
+    std::string render_pin(const llog::Captures::Capture &capture, int cols) {
+        std::string text = capture.keyword + ":" + llog::utils::strip_ansi(*capture.value);
+        for (auto &c : text) {
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
+                c = ' ';
+        }
+
+        // count UTF-8 code points (continuation bytes don't take a column)
+        const int max_cols = std::max(cols - 1, 1);
+        int used = 0;
+        size_t cut = text.size();
+        for (size_t i = 0; i < text.size(); i++) {
+            if ((static_cast<unsigned char>(text[i]) & 0xc0) == 0x80)
+                continue;
+            if (used == max_cols) {
+                cut = i;
+                break;
+            }
+            used++;
+        }
+        text.resize(cut);
+
+        const size_t prefix = std::min(capture.keyword.size() + 1, text.size());
+        return "\e[1;36m" + text.substr(0, prefix) + "\e[0;37m" + text.substr(prefix);
+    }
+
+    // expects the cursor at column 0 of the row right below the pinned area
+    void erase_pins() {
+        if (g_pinned_rows > 0)
+            printf("\033[%dA\r\033[J", g_pinned_rows);
+        g_pinned_rows = 0;
+    }
+
+    void draw_pins() {
+        if (!g_readline)
+            return;
+
+        int rows = 0, cols = 0;
+        rl_get_screen_size(&rows, &cols);
+        if (cols <= 0)
+            cols = 80;
+
+        for (const auto &capture : g_readline->captures().list()) {
+            if (!capture.value)
+                continue;
+            printf("%s\n", render_pin(capture, cols).c_str());
+            g_pinned_rows++;
+        }
+    }
 
     void line_handler(char *line) {
         llog::MessagePtr cmd;
@@ -51,6 +107,24 @@ namespace {
             if (strlen(line) > 0) {
                 add_history(line); // Add to history
             }
+
+            // the entered line moved the cursor below it, leaving the prompt row(s) between
+            // the pinned area and the new prompt: move the echoed command above the pins
+            if (g_pinned_rows > 0) {
+                int rows = 0, cols = 0;
+                rl_get_screen_size(&rows, &cols);
+                size_t width = g_prompt.size();
+                for (const char *p = line; *p; p++) {
+                    if ((static_cast<unsigned char>(*p) & 0xc0) != 0x80)
+                        width++;
+                }
+                // a line exactly filling the last row still wraps the cursor to the next one
+                int echo_rows = cols > 0 ? static_cast<int>(width / static_cast<size_t>(cols)) + 1 : 1;
+                printf("\033[%dA\r\033[J%s%s\n", g_pinned_rows + echo_rows, g_prompt.c_str(), line);
+                g_pinned_rows = 0;
+                draw_pins();
+                fflush(stdout);
+            }
             free(line); // Free the memory allocated by readline
         }
         // Re-install handler for next line
@@ -61,8 +135,8 @@ namespace {
 
     }
 
-    // Temporarily hides the prompt and the line being typed, runs `print`,
-    // then redraws the prompt (picking up any prompt change) and the typed line.
+    // Temporarily hides the prompt, the line being typed and the pinned captures, runs `print`,
+    // then redraws the pins, the prompt (picking up any prompt change) and the typed line.
     template <typename F>
     void print_above_prompt(F &&print) {
         char *saved_line = rl_copy_text(0, rl_end);
@@ -72,7 +146,9 @@ namespace {
         rl_replace_line("", 0);
         rl_redisplay();
 
+        erase_pins();
         print();
+        draw_pins();
         fflush(stdout);
 
         rl_restore_prompt();
@@ -166,6 +242,12 @@ bool llog::Readline::handle(MessagePtr msg) {
     switch (msg->type()) {
         case MessageType::LOG_MSG_GENERIC:
             if (auto msg_cast = std::dynamic_pointer_cast<GenericMessage>(msg)) {
+                // captured lines only update their pinned value: not shown, not buffered
+                if (m_captures.capture(msg_cast->msg())) {
+                    print_above_prompt([] {});
+                    break;
+                }
+
                 // every session buffers what passes its own filters, active or not;
                 // repeated lines are dropped (dedup on) or counted (dedup info)
                 for (auto &session : m_sessions)
@@ -198,6 +280,10 @@ bool llog::Readline::handle(MessagePtr msg) {
 
         case MessageType::LOG_MSG_TYPE_SERVER_SESSION_CHANGE:
             handle_session(msg);
+            break;
+
+        case MessageType::LOG_MSG_TYPE_SERVER_CAPTURE_CHANGE:
+            handle_capture(msg);
             break;
 
         case MessageType::LOG_MSG_TYPE_SERVER_STATE_CHANGE:
@@ -284,6 +370,10 @@ std::vector<std::string> llog::Readline::session_names() const {
     for (const auto &session : m_sessions)
         names.push_back(session->name());
     return names;
+}
+
+const llog::Captures & llog::Readline::captures() const {
+    return m_captures;
 }
 
 llog::Session & llog::Readline::active() {
@@ -429,7 +519,7 @@ void llog::Readline::save_state(const std::string &path_text) {
         return;
     }
 
-    write_state(out, m_dedup, m_severity_settings, m_active, m_sessions);
+    write_state(out, m_dedup, m_severity_settings, m_active, m_sessions, m_captures);
 
     out.close();
     if (!out) {
@@ -466,6 +556,7 @@ void llog::Readline::restore_state(const std::string &path_text) {
     m_sessions = std::move(state->sessions);
     m_dedup = state->dedup;
     m_severity_settings = std::move(state->severity_settings);
+    m_captures = std::move(state->captures);
     switch_session(state->active);
 
     report("restore: restored " + std::to_string(m_sessions.size()) + " session(s) from " + path.string());
@@ -521,6 +612,44 @@ void llog::Readline::handle_filterout(const MessagePtr &msg) {
             filter_outs.clear();
             report("filterout: filters are cleared");
             break;
+    }
+}
+
+void llog::Readline::handle_capture(const MessagePtr &msg) {
+    auto msg_cast = std::dynamic_pointer_cast<CmdParserCapture>(msg);
+    if (!msg_cast)
+        return;
+
+    const auto &keyword = msg_cast->keyword();
+
+    // report() redraws the pinned area, so a removed capture's pin goes away with it
+    switch (msg_cast->action()) {
+        case CmdParserCapture::Action::ADD:
+            if (m_captures.add(keyword))
+                report("capture: added: lines starting with '" + keyword + ":' are pinned");
+            else
+                report("capture: already present: " + keyword);
+            break;
+
+        case CmdParserCapture::Action::REMOVE:
+            if (auto removed = m_captures.remove(keyword))
+                report("capture: removed: " + *removed);
+            else
+                report("capture: not found: " + keyword);
+            break;
+
+        case CmdParserCapture::Action::LIST: {
+            const auto &list = m_captures.list();
+            if (list.empty()) {
+                report("capture: no captures");
+                break;
+            }
+            report("capture: " + std::to_string(list.size()) + " capture(s):");
+            int idx = 1;
+            for (const auto &c : list)
+                report("  " + std::to_string(idx++) + ": " + c.keyword + (c.value ? "" : "  (nothing captured yet)"));
+            break;
+        }
     }
 }
 
