@@ -20,11 +20,17 @@ bool llog::Session::accepts(const std::string &line) const {
     return true;
 }
 
-void llog::Session::store(const GenericMessagePtr &msg) {
+void llog::Session::store(const GenericMessagePtr &msg, DedupOnOff::DedupType dedup) {
     if (!accepts(msg->msg()))
         return;
 
-    m_buffer.push_back(msg);
+    if (dedup != DedupOnOff::DedupType::OFF && !m_buffer.empty() && m_buffer.back().msg->msg() == msg->msg()) {
+        if (dedup == DedupOnOff::DedupType::INFO)
+            m_buffer.back().repeated++;
+        return;
+    }
+
+    m_buffer.push_back({msg});
     m_buffer_bytes += msg->msg().size();
     evict();
 }
@@ -32,12 +38,12 @@ void llog::Session::store(const GenericMessagePtr &msg) {
 void llog::Session::evict() {
     // always keep at least the newest line, even if it alone exceeds the limit
     while (m_buffer_bytes > m_buffer_limit && m_buffer.size() > 1) {
-        m_buffer_bytes -= m_buffer.front()->msg().size();
+        m_buffer_bytes -= m_buffer.front().msg->msg().size();
         m_buffer.pop_front();
     }
 }
 
-const std::deque<llog::GenericMessagePtr> & llog::Session::buffer() const {
+const std::deque<llog::Session::Entry> & llog::Session::buffer() const {
     return m_buffer;
 }
 

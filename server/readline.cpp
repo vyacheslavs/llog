@@ -150,9 +150,10 @@ bool llog::Readline::handle(MessagePtr msg) {
     switch (msg->type()) {
         case MessageType::LOG_MSG_GENERIC:
             if (auto msg_cast = std::dynamic_pointer_cast<GenericMessage>(msg)) {
-                // every session buffers what passes its own filters, active or not
+                // every session buffers what passes its own filters, active or not;
+                // repeated lines are dropped (dedup on) or counted (dedup info)
                 for (auto &session : m_sessions)
-                    session->store(msg_cast);
+                    session->store(msg_cast, m_dedup);
 
                 if (m_severity_settings[static_cast<int>(msg_cast->sev())] && active().accepts(msg_cast->msg()))
                     display(msg_cast);
@@ -303,26 +304,34 @@ void llog::Readline::replay_active() {
             " (" + format_kb(session.buffer_bytes()) + " buffered)")->formatted().c_str());
 
         const std::string *prev = nullptr;
-        int repeated = 0;
+        // repeats recorded on the entries (dedup info at receive time) are always shown;
+        // adjacent identical entries are collapsed by the current mode
+        int recorded = 0;
+        int collapsed = 0;
         auto flush_repeated = [&] {
-            if (repeated > 0 && m_dedup == DedupOnOff::DedupType::INFO)
+            int repeated = recorded + (m_dedup == DedupOnOff::DedupType::INFO ? collapsed : 0);
+            if (repeated > 0)
                 printf(repeated == 1 ? " (repeated %d more time)\n" : " (repeated %d times)\n", repeated);
-            repeated = 0;
+            recorded = 0;
+            collapsed = 0;
         };
 
-        for (const auto &msg : session.buffer()) {
+        for (const auto &entry : session.buffer()) {
+            const auto &msg = entry.msg;
             // filters may have changed since the line was buffered
             if (!m_severity_settings[static_cast<int>(msg->sev())] || !session.accepts(msg->msg()))
                 continue;
 
             if (m_dedup != DedupOnOff::DedupType::OFF && prev && *prev == msg->msg()) {
-                repeated++;
+                collapsed++;
+                recorded += entry.repeated;
                 continue;
             }
 
             flush_repeated();
             printf("%s\n", msg->formatted().c_str());
             prev = &msg->msg();
+            recorded = entry.repeated;
         }
         flush_repeated();
     });
@@ -355,13 +364,17 @@ void llog::Readline::save_active(const std::string &path_text) {
         return;
     }
 
-    // same lines a switch would replay (current filters and severity), without dedup collapsing
+    // same lines a switch would replay (current filters and severity), without dedup collapsing;
+    // repeats recorded in dedup info mode are written as a note after their line
     const auto &session = active();
     size_t lines = 0;
-    for (const auto &msg : session.buffer()) {
+    for (const auto &entry : session.buffer()) {
+        const auto &msg = entry.msg;
         if (!m_severity_settings[static_cast<int>(msg->sev())] || !session.accepts(msg->msg()))
             continue;
         out << utils::strip_ansi(msg->formatted()) << '\n';
+        if (entry.repeated > 0)
+            out << (entry.repeated == 1 ? " (repeated 1 more time)" : " (repeated " + std::to_string(entry.repeated) + " times)") << '\n';
         lines++;
     }
 
