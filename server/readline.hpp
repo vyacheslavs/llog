@@ -38,6 +38,9 @@ namespace llog {
             void handle_grep(const MessagePtr& msg);
             void handle_session(const MessagePtr& msg);
             void save_active(const std::string& path);
+            // "save"/"restore": all sessions, their filters and buffers, plus dedup and severity settings
+            void save_state(const std::string& path);
+            void restore_state(const std::string& path);
 
             // resolves a session by name, or by index as shown in "session list"
             [[nodiscard]] std::optional<size_t> find_session(const std::string& name_or_index) const;

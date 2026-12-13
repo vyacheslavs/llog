@@ -15,6 +15,13 @@ llog::GenericMessagePtr llog::GenericMessage::create(severity sev, const std::st
     return std::move(r);
 }
 
+llog::GenericMessagePtr llog::GenericMessage::create(severity sev, const std::string &id, const std::string &msg,
+                                                     std::chrono::system_clock::time_point time) {
+    auto r = create(sev, id, msg);
+    r->m_time = time;
+    return r;
+}
+
 llog::GenericMessagePtr llog::GenericMessage::create(const std::string &id, const uint8_t *payload, size_t size) {
     GenericMessagePtr r(new GenericMessage);
 
@@ -78,6 +85,14 @@ const std::string & llog::GenericMessage::msg() const {
 
 llog::severity llog::GenericMessage::sev() const {
     return m_severity;
+}
+
+const std::string & llog::GenericMessage::id() const {
+    return m_id;
+}
+
+std::chrono::system_clock::time_point llog::GenericMessage::time() const {
+    return m_time;
 }
 
 llog::MsgLogPtr llog::MsgLog::create(HandlerChainLinkPtr h, const std::string& id) {

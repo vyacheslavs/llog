@@ -35,6 +35,12 @@ void llog::Session::store(const GenericMessagePtr &msg, DedupOnOff::DedupType de
     evict();
 }
 
+void llog::Session::append(const GenericMessagePtr &msg, int repeated) {
+    m_buffer.push_back({msg, repeated});
+    m_buffer_bytes += msg->msg().size();
+    evict();
+}
+
 void llog::Session::evict() {
     // always keep at least the newest line, even if it alone exceeds the limit
     while (m_buffer_bytes > m_buffer_limit && m_buffer.size() > 1) {

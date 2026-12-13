@@ -18,6 +18,7 @@ namespace llog {
         LOG_MSG_TYPE_SERVER_FILTEROUT_CHANGE = 11,
         LOG_MSG_TYPE_SERVER_GREP_CHANGE      = 12,
         LOG_MSG_TYPE_SERVER_SESSION_CHANGE   = 13,
+        LOG_MSG_TYPE_SERVER_STATE_CHANGE     = 14,
     };
 
     class Message {

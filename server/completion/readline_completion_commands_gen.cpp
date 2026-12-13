@@ -16,6 +16,8 @@ namespace {
         "filterout",
         "grep",
         "session",
+        "save",
+        "restore",
         "quit",
         "exit",
         nullptr
