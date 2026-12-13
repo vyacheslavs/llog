@@ -8,6 +8,7 @@
 #include <string>
 
 #include "msglog.hpp"
+#include "parser/cmd_parser_dedup.hpp"
 
 namespace llog {
 
@@ -24,10 +25,19 @@ namespace llog {
             // true if the line passes this session's filterout and grep filters
             [[nodiscard]] bool accepts(const std::string& line) const;
 
-            // buffers the message if it passes the filters; evicts oldest lines past the byte limit
-            void store(const GenericMessagePtr& msg);
+            // a buffered line plus how many times it was repeated right after itself
+            // (recorded in dedup info mode, so a replay can show the repeat note)
+            struct Entry {
+                GenericMessagePtr msg;
+                int repeated {0};
+            };
 
-            [[nodiscard]] const std::deque<GenericMessagePtr>& buffer() const;
+            // buffers the message if it passes the filters; evicts oldest lines past the byte limit.
+            // a line identical to the last buffered one is dropped in dedup on mode,
+            // counted on that entry in dedup info mode, and stored again in dedup off mode
+            void store(const GenericMessagePtr& msg, DedupOnOff::DedupType dedup);
+
+            [[nodiscard]] const std::deque<Entry>& buffer() const;
             [[nodiscard]] size_t buffer_bytes() const;
             [[nodiscard]] size_t buffer_limit() const;
             // evicts the oldest lines right away if the buffer is now over the limit
@@ -47,7 +57,7 @@ namespace llog {
             std::string m_name;
             size_t m_buffer_limit;
             size_t m_buffer_bytes {0};
-            std::deque<GenericMessagePtr> m_buffer;
+            std::deque<Entry> m_buffer;
 
             std::list<std::string> m_filter_outs;
             std::optional<std::regex> m_grep;
